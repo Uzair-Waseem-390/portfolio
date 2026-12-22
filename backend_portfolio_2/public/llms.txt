@@ -1,41 +1,23 @@
 # Uzair Waseem Portfolio
 
-> Backend Developer, AI Engineer, and Flutter Developer building scalable real-world software systems.
+> Backend engineer building tested, CI-verified Django and FastAPI APIs.
 
 ## Main Website
 - Homepage: https://uzair-waseem.vercel.app/
 
 ## About
-Uzair Waseem is a Software Engineer and Backend Developer specializing in Django, FastAPI, scalable backend systems, AI powered applications, and Flutter development.
+Uzair Waseem is a backend engineer (BS Software Engineering, University of Agriculture Faisalabad) specializing in Django, FastAPI, PostgreSQL, Redis and Celery. Open to remote backend roles worldwide.
 
 ## Main Projects
-- GazaBridge — Volunteer-driven global learning platform connecting people worldwide through free digital education and mentorship.
-- PathWeaver — AI Job Assistant
-- Escape-X — Story-based game project focused on immersive gameplay and storytelling.
+- AlphaPK: wholesale inventory and accounting backend (19 Django apps, FIFO costing, 500+ tests, GitHub Actions CI on PostgreSQL)
+- GazaBridge: volunteer platform API (JWT with one-time Redis refresh rotation, Google OAuth, Channels chat, Celery, 140+ tests)
+- Datavo: AI database schema architect (FastAPI, 86 pytest tests, Docker, CI)
+- PathWeaver: AI job assistant (Django, Celery Beat, Redis)
 
 ## Skills
-- Python
-- Django
-- FastAPI
-- Flutter
-- React
-- REST APIs
-- Artificial Intelligence
-- Machine Learning
-- Backend Development
-- System design
-- Full Stack Development
-
-## Focus Areas
-- Scalable Backend Systems
-- AI Applications
-- Production-Ready APIs
-- Mobile App Development
-- Real-World Software Engineering
-
-## Organization
-- GazaBridge
+Python, Django, Django REST Framework, FastAPI, PostgreSQL, Redis, Celery, JWT auth, Docker, GitHub Actions, pytest
 
 ## Social Links
 - GitHub: https://github.com/Uzair-Waseem-390
 - LinkedIn: https://www.linkedin.com/in/uzair-waseem-digital/
+- Email: uzairwaseem390@gmail.com
