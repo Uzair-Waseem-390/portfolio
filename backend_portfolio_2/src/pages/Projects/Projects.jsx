@@ -110,11 +110,11 @@ const PROJECTS = [
     id: 4,
     title: 'PathWeaver — AI Job Assistant',
     frameworks: ['django'],
-    tags: ['Django', 'DRF', 'Celery Beat', 'AI Agents', 'PostgreSQL'],
+    tags: ['Django', 'DRF', 'Celery', 'AI Agents', 'PostgreSQL'],
     tagIcons: {
       Django:         { color: 'text-green-400 border-green-800 bg-green-950/30' },
       DRF:            { color: 'text-emerald-400 border-emerald-800 bg-emerald-950/30' },
-      'Celery Beat':  { color: 'text-orange-400 border-orange-800 bg-orange-950/30' },
+      'Celery':  { color: 'text-orange-400 border-orange-800 bg-orange-950/30' },
       'AI Agents':    { color: 'text-pink-400 border-pink-800 bg-pink-950/30' },
       PostgreSQL:     { color: 'text-indigo-400 border-indigo-800 bg-indigo-950/30' },
     },
@@ -126,12 +126,12 @@ const PROJECTS = [
     highlights: [
       'Scrapes jobs from multiple platforms, filtered by your preferences',
       'AI reads resume, calculates match score, auto-optimizes if score > 80',
-      'Celery Beat schedules scraping every 24 hrs — runs without user input',
+      'Chained Celery tasks (scrape → analyze → email) with 24-hour run guards inside each task',
       'Email notifications with matched job + tailored resume attached',
     ],
     architecture: [
       { k: 'Backend',   v: 'Django REST Framework + React frontend' },
-      { k: 'Tasks',     v: 'Celery workers + Celery Beat scheduler' },
+      { k: 'Tasks',     v: 'Celery workers, chained tasks, 24h guards' },
       { k: 'Broker',    v: 'Redis as message broker & result backend' },
       { k: 'AI Layer',  v: 'AI models for resume parsing & job matching' },
     ],

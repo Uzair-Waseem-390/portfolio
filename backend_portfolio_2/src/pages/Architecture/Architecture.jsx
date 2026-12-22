@@ -52,7 +52,7 @@ const content = {
   "previous": null,
   "results": [...]
 }`,
-      paginationNote: 'DRF PageNumberPagination. count is the total across all pages. next/previous are full URLs ready to use. GazaBridge uses this for paginated course and resource listings — cached in Redis DB 1.',
+      paginationNote: 'DRF PageNumberPagination. count is the total across all pages. next/previous are full URLs ready to use. GazaBridge uses this for paginated course and resource listings — cached in Redis (versioned list-cache keys).',
       router: 'Django Router auto-generates URL patterns from ViewSets. Reduces boilerplate, enforces RESTful conventions. GazaBridge uses this across 6 backend modules — users, auth, posts, courses, live sessions, resources.',
       docStyle: 'GazaBridge uses drf-spectacular for auto-generated OpenAPI 3.0 docs at /api/docs/. Zero manual maintenance — schema stays in sync with code automatically.',
       highlights: [
@@ -109,7 +109,7 @@ const content = {
         { label: 'Why JWT',            text: 'Stateless — server holds no session. Scales horizontally without shared session store. Token contains user_id, role, expiry embedded and signed.' },
         { label: 'Access Token TTL',   text: '15-minute expiry. Short TTL limits blast radius if token is stolen. Client refreshes silently before expiry using the refresh token.' },
         { label: 'Refresh Token',      text: 'Long-lived (7 days), stored in DB as a hash. One-time use — rotated on every refresh call. Invalidated immediately on logout.' },
-        { label: 'Token Blacklisting', text: 'GazaBridge uses Redis DB 2 for JWT blacklisting — instant revocation on logout without waiting for access token TTL to expire.' },
+        { label: 'Token Blacklisting', text: 'GazaBridge stores blacklisted access-token IDs in Redis (auth:blacklist:<jti>, TTL = token lifetime) — instant revocation on logout without waiting for access token TTL to expire.' },
         { label: 'Password Hashing',   text: 'bcrypt with cost factor 12. Never stored in plaintext. Never logged. Compare-only via bcrypt.checkpw().' },
         { label: 'Brute Force',        text: 'Login endpoint rate limited — 10/min per IP via GazaBridge\'s custom GlobalRateLimitMiddleware. Account lockout after repeated failures.' },
       ],
@@ -128,10 +128,11 @@ SIMPLE_JWT = {
 }
 
 # Redis partition map (GazaBridge)
-# DB 0  →  Celery broker + result backend
-# DB 1  →  Django API cache (paginated views)
-# DB 2  →  Rate limiter + JWT token blacklist`,
-      errorNote: 'GazaBridge isolates the JWT blacklist into Redis DB 2 — completely separate from the task broker (DB 0) and API cache (DB 1). Flushing one partition never corrupts the others.',
+# Separated by key prefix, DB index configurable per workload:
+# REDIS_BROKER_DB      →  Celery broker + results, Channels layer
+# REDIS_CACHE_DB       →  django_cache:* (API cache), auth:* (refresh store + blacklist)
+# REDIS_RATE_LIMIT_DB  →  rl:user:* / rl:ip:* sliding-window counters`,
+      errorNote: 'GazaBridge keeps the JWT blacklist under its own auth:blacklist:* prefix, separate from the task broker and API cache keys. The blacklist check fails closed: if Redis is down, the request is rejected.',
       paginationFormat: `# auth_app/views.py — Google OAuth2 + JWT
 class GoogleLoginView(APIView):
     def post(self, request):
@@ -151,7 +152,7 @@ class GoogleLoginView(APIView):
       router: 'JWTAuthentication middleware validates Bearer tokens globally. Per-view permission_classes override. GazaBridge uses IsAuthenticated on all write endpoints, AllowAny on public resource discovery.',
       docStyle: 'GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and all secrets are env-separated. Never committed. Loaded via python-dotenv at startup.',
       highlights: [
-        { k: 'Redis DB 2',         v: 'GazaBridge\'s blacklist lives in Redis DB 2 — isolated partition. Logout = instant revocation. Token TTL doesn\'t matter after blacklisting.' },
+        { k: 'Blacklist Keys',      v: 'GazaBridge\'s blacklist lives under auth:blacklist:<jti> with TTL equal to the remaining token life. Logout = instant revocation, and keys clean themselves up.' },
         { k: 'IP Spoofing Guard',  v: 'GlobalRateLimitMiddleware reads real IP from X-Forwarded-For only when request comes from a trusted proxy in RATE_LIMIT_TRUSTED_PROXIES. Direct requests always use REMOTE_ADDR.' },
         { k: 'Custom Claims',      v: 'Extend TokenObtainPairSerializer to embed role, org_id into token payload at generation time. Decoded on every request — no extra DB lookup.' },
       ],
@@ -314,14 +315,14 @@ async def get_user_schemas(
       principles: [
         { label: 'Why Async',          text: 'If a task can fail independently, retry independently, or run on a different machine — it belongs in a queue. Never block a request cycle with heavy work.' },
         { label: 'Celery + Redis',     text: 'Celery workers consume tasks from Redis queue. Each task is independent — retryable, monitorable, scalable. Redis broker is the contract between web and worker.' },
-        { label: 'Celery Beat',        text: 'Periodic task scheduler — cron without cron. PathWeaver uses Beat to trigger job scraping every 24 hours without any user action.' },
+        { label: 'Run Guards',         text: 'PathWeaver has no Beat schedule: each scraper task checks its own last-run log and skips if it ran in the last 24 hours, so a single worker is enough and duplicate runs are harmless.' },
         { label: 'Retry Strategy',     text: 'Tasks declare max_retries and countdown. Transient failures (SMTP timeout, DB lock) retry automatically with exponential backoff.' },
         { label: 'Task Isolation',     text: 'Each task does one thing. No task chains that silently fail mid-chain. Failure in step 2 does not corrupt step 1 output.' },
-        { label: 'Result Backends',    text: 'GazaBridge uses Redis DB 0 as both broker and result backend. Task results stored temporarily — not a permanent log.' },
+        { label: 'Result Backends',    text: 'GazaBridge uses the same Redis DB as both broker and result backend. Task results stored temporarily — not a permanent log.' },
       ],
     },
     django: {
-      tag: 'Celery + Redis + Celery Beat',
+      tag: 'Celery + Redis',
       tagColor: 'text-green-400 border-green-800 bg-green-950/30',
       errorFormat: `# GazaBridge — async email task (Celery)
 # forget_password/tasks.py
@@ -343,35 +344,24 @@ def send_reset_email(self, user_id: int, token: str):
     except Exception as exc:
         raise self.retry(exc=exc, countdown=30)`,
       errorNote: 'GazaBridge offloads all email to Celery — verification emails, password resets. bind=True exposes self for retry. countdown=30 waits 30s before retry. Request returns immediately — user never waits for SMTP.',
-      paginationFormat: `# PathWeaver — Celery Beat scheduled pipeline
-# celery.py / settings.py
-
-CELERY_BEAT_SCHEDULE = {
-    "scrape-jobs-daily": {
-        "task":     "jobs.tasks.scrape_and_score",
-        "schedule": crontab(hour=2, minute=0),  # 2 AM daily
-    },
-}
-
+      paginationFormat: `# PathWeaver — chained Celery tasks with in-task 24h guard
 # jobs/tasks.py
-@shared_task
-def scrape_and_score():
-    jobs = scrape_all_platforms()         # step 1: scrape
-    for job in jobs:
-        score_and_notify.delay(job.id)    # step 2: queue per-job scoring
 
-@shared_task(bind=True, max_retries=3)
-def score_and_notify(self, job_id: int):
-    job    = Job.objects.get(pk=job_id)
-    score  = run_ai_matcher(job)          # step 3: AI scoring
-    if score >= 80:
-        optimize_and_email.delay(job_id, score)  # step 4: only if match`,
-      paginationNote: 'PathWeaver\'s full pipeline: scrape → queue individual jobs → AI score each → if score ≥ 80, optimize resume → send email. Every step is a separate Celery task — independently retryable, independently monitorable.',
-      router: 'Celery workers run as separate processes, optionally separate machines. Scale workers independently from web workers. Redis DB 0 is the shared contract — broker and result backend.',
-      docStyle: 'Three terminals in development: Django server · Redis server · Celery worker. Celery Beat runs as a fourth process for scheduled tasks. All four required for full PathWeaver pipeline.',
+@shared_task(bind=True, name="jobs.run_joinrise_scraper")
+def run_joinrise_scraper_task(self, force: bool = False):
+    if not force and not ScraperLogSelector.should_run_scraper("joinrise", hours=24):
+        return {"skipped": True, "reason": "ran_recently"}
+
+    result = JoinRiseScraperWrapper.run_for_all_users(users)   # step 1: scrape
+    ...
+    if total_saved > 0:                                        # step 2: chain
+        run_job_analysis_task.apply_async(countdown=1)         # AI-score new jobs`,
+      paginationNote: 'PathWeaver\'s pipeline: scrape → if new jobs were saved, dispatch the analysis task → AI score each job (with model fallback and 429 retry) → tailored resume and email. Each stage is its own Celery task with a run log.',
+      router: 'Celery workers run as separate processes, optionally separate machines. Scale workers independently from web workers. The Redis broker is the shared contract — broker and result backend.',
+      docStyle: 'Three terminals in development: Django server · Redis server · Celery worker. Celery runs without Beat in PathWeaver: the 24-hour guard lives inside each task.',
       highlights: [
-        { k: 'Redis DB 0',      v: 'GazaBridge and PathWeaver both use Redis DB 0 as the Celery broker and result backend — isolated from cache (DB 1) and rate limiter (DB 2).' },
-        { k: 'Celery Beat',     v: 'PathWeaver\'s scraping runs on schedule via Celery Beat — no cron, no manual trigger. 2 AM daily, fully automated, survives server restarts.' },
+        { k: 'Redis DB 0',      v: 'GazaBridge and PathWeaver both use Redis as the Celery broker and result backend; the DB index is configurable in GazaBridge (REDIS_BROKER_DB).' },
+        { k: 'Run Guards',      v: 'PathWeaver\'s scraper tasks log each run and skip if one ran in the last 24 hours (force=True overrides) — idempotent without a scheduler.' },
         { k: 'Task Queuing',    v: 'score_and_notify.delay(job_id) enqueues without waiting. Web request returns instantly. Worker picks up job from Redis and processes independently.' },
       ],
     },
@@ -433,7 +423,7 @@ class WorkerSettings:
       subtitle: 'Caching, pagination, connection pooling, and background offloading',
       principles: [
         { label: 'Redis Caching',      text: 'Read-heavy endpoints cached in Redis. Cache-aside pattern: read from cache, fallback to DB on miss, write to cache. TTL enforced per resource type.' },
-        { label: '3-Partition Redis',  text: 'GazaBridge uses 3 isolated Redis partitions — DB 0 for Celery, DB 1 for API cache, DB 2 for rate limiting + JWT blacklist. Never a flat pool.' },
+        { label: 'Redis Separation',   text: 'GazaBridge separates Celery, API cache, auth tokens and rate limiting by key prefix, with a per-workload DB index configurable through env vars when the Redis provider supports multiple databases.' },
         { label: 'Pagination',         text: 'Unbounded queries are a P0 performance risk. All list endpoints paginated. Cursor-based pagination for real-time feeds.' },
         { label: 'DB Connection Pool', text: 'GazaBridge uses Supabase PgBouncer — connection pooler at port 6543. Prevents per-request DB handshakes under concurrent load.' },
         { label: 'Background Workers', text: 'Expensive operations (email, AI scoring, report generation) offloaded to Celery. Response returns immediately — user never waits.' },
@@ -443,25 +433,21 @@ class WorkerSettings:
     django: {
       tag: 'Redis 3-Partition + Gunicorn + Celery',
       tagColor: 'text-green-400 border-green-800 bg-green-950/30',
-      errorFormat: `# GazaBridge — 3-partition Redis config
-# settings.py
+      errorFormat: `# GazaBridge — Redis config (settings.py)
+REDIS_BROKER_DB     = int(os.getenv("REDIS_BROKER_DB", 0))
+REDIS_CACHE_DB      = int(os.getenv("REDIS_CACHE_DB", 0))
+REDIS_RATE_LIMIT_DB = int(os.getenv("REDIS_RATE_LIMIT_DB", 0))
 
-CACHES = {
-    "default": {
-        "BACKEND":  "django_redis.cache.RedisCache",
-        "LOCATION": "redis://localhost:6379/1",   # DB 1 — API cache only
-    }
-}
+CACHES = {"default": {
+    "BACKEND":    "django.core.cache.backends.redis.RedisCache",
+    "LOCATION":   f"{REDIS_URL}/{REDIS_CACHE_DB}",
+    "KEY_PREFIX": "django_cache",
+}}
+CELERY_BROKER_URL     = f"{REDIS_URL}/{REDIS_BROKER_DB}"
+CELERY_RESULT_BACKEND = f"{REDIS_URL}/{REDIS_BROKER_DB}"
 
-CELERY_BROKER_URL    = "redis://localhost:6379/0"  # DB 0 — broker
-CELERY_RESULT_BACKEND = "redis://localhost:6379/0" # DB 0 — results
-
-RATE_LIMIT_REDIS = {
-    "host": "localhost",
-    "port": 6379,
-    "db":   2,   # DB 2 — rate limiter + JWT blacklist
-}`,
-      errorNote: 'Three fully isolated Redis partitions. Flushing the rate limiter (DB 2) never corrupts cached responses (DB 1) or pending Celery tasks (DB 0). Critical for operational safety in GazaBridge.',
+RATE_LIMIT_REDIS = {"DB": REDIS_RATE_LIMIT_DB, ...}   # keys: rl:user:<id> / rl:ip:<ip>`,
+      errorNote: 'Each workload has its own key prefix and its own configurable DB index. Defaults are all DB 0 so single-DB managed Redis plans work; locally or on a multi-DB server, set the three env vars to split them.',
       paginationFormat: `# GazaBridge — cache-aside on paginated course list
 from django.core.cache import cache
 
@@ -472,18 +458,18 @@ class CourseListView(ListAPIView):
 
         cached = cache.get(cache_key)
         if cached:
-            return Response(cached)   # Redis DB 1 HIT
+            return Response(cached)   # Redis cache HIT
 
         qs   = self.get_queryset()
         data = self.get_serializer(qs, many=True).data
         cache.set(cache_key, data, timeout=120)  # 2-min TTL
         return Response(data)         # DB MISS → cache write`,
-      paginationNote: 'Paginated course listings cached per page in Redis DB 1. TTL 120s — stale reads are acceptable for course discovery. Cache invalidated on course create/update via post_save signal.',
+      paginationNote: 'Paginated course listings cached per page in Redis. TTL 120s — stale reads are acceptable for course discovery. Cache invalidated on course create/update via post_save signal.',
       router: 'Gunicorn with sync workers. CONN_MAX_AGE in settings reuses DB connections per worker. Celery handles all heavy lifting — web workers stay lean and fast.',
       docStyle: 'Django Debug Toolbar in dev shows query count, query time, and cache hits per request. Catches N+1 regressions immediately during development.',
       highlights: [
-        { k: '3-Partition',     v: 'GazaBridge\'s Redis isolation principle: broker, cache, and rate limiter never share a database index. Operational safety and clear ownership per partition.' },
-        { k: 'Celery Beat',     v: 'PathWeaver uses Celery Beat for cache warmup — pre-populates Redis before traffic hits. Prevents cold-cache latency spikes on schedule.' },
+        { k: 'Redis Separation', v: 'GazaBridge separates broker, cache and rate limiter by key prefix, with a configurable DB index per workload (REDIS_BROKER_DB / REDIS_CACHE_DB / REDIS_RATE_LIMIT_DB) where the provider allows it.' },
+        { k: 'Cache Versioning', v: 'GazaBridge versions list-cache keys (cache_utils) so a write invalidates a whole family of paginated responses with one counter bump.' },
         { k: 'CONN_MAX_AGE',   v: 'Reuses DB connections per Gunicorn worker across requests. Reduces Supabase PgBouncer handshake overhead — especially important for short-lived requests.' },
       ],
     },
@@ -661,7 +647,7 @@ async def health():
 ✅ ORM migrations — makemigrations / migrate
 ✅ DRF — serializers, viewsets, permissions
 ✅ SimpleJWT — auth in one package
-✅ Celery + Beat — async pipelines without framework switch
+✅ Celery — async pipelines without framework switch
 ✅ Session, CSRF, security headers by default
 ✅ Large ecosystem — packages for everything
 ✅ Strong conventions — less architectural debate`,
@@ -674,12 +660,12 @@ async def health():
 ⚠  OpenAPI spec requires drf-spectacular add-on
 ⚠  Pydantic-style validation needs extra setup`,
       paginationNote: 'Not weaknesses — tradeoffs. Django\'s sync model is perfectly adequate for most use cases under 10k rpm with proper caching, Celery for async, and Redis for performance.',
-      router: 'Choose Django when: building SaaS platforms, admin-heavy systems, async pipeline apps (Celery + Beat), or shipping fast with a small team. This portfolio is the proof.',
+      router: 'Choose Django when: building SaaS platforms, admin-heavy systems, async pipeline apps (Celery), or shipping fast with a small team. This portfolio is the proof.',
       docStyle: 'GazaBridge, PathWeaver, and School Management System all demonstrate Django at production scale — each with different architectural patterns: API platform, automation pipeline, multi-tenant SaaS.',
       highlights: [
         { k: 'Admin',          v: 'Django Admin generates CRUD UI from models automatically. GazaBridge\'s admin_app module uses it for volunteer management without a single custom UI component.' },
         { k: 'Signals',        v: 'post_save signals for decoupled side effects — cache invalidation on course update, enrollment notification on create. Dangerous if overused, powerful when scoped.' },
-        { k: 'Management Cmds', v: 'python manage.py custom_command for one-off scripts, data migrations, seed scripts. Combined with Celery Beat for scheduled automation in PathWeaver.' },
+        { k: 'Management Cmds', v: 'python manage.py custom_command for one-off scripts, data migrations, seed scripts. Used in PathWeaver to trigger scraper and analysis tasks manually.' },
       ],
     },
     fastapi: {
